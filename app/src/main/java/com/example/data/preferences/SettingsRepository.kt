@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.theme.BuiltInThemes
 import com.example.domain.theme.SonicThemeConfig
+import com.example.notification.FastNotificationPrefs
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -40,11 +41,14 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun updateSettings(transform: (SonicSettings) -> SonicSettings) {
+        var updatedSnapshot: SonicSettings? = null
         context.sonicDataStore.edit { prefs ->
             val current = SonicSettings.fromJson(prefs[settingsKey])
             val updated = transform(current)
+            updatedSnapshot = updated
             prefs[settingsKey] = updated.toJson()
         }
+        updatedSnapshot?.let { FastNotificationPrefs.syncFromSettings(context, it) }
     }
 
     suspend fun updateActiveThemeConfig(transform: (SonicThemeConfig) -> SonicThemeConfig) {
@@ -57,20 +61,26 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setActiveThemeConfig(config: SonicThemeConfig) {
+        var updatedSnapshot: SonicSettings? = null
         context.sonicDataStore.edit { prefs ->
             prefs[customThemeKey] = config.toJson()
             val currentSettings = SonicSettings.fromJson(prefs[settingsKey])
-            prefs[settingsKey] = currentSettings.copy(
+            val updated = currentSettings.copy(
                 activeThemeId = config.id,
                 themeMode = config.baseMode
-            ).toJson()
+            )
+            updatedSnapshot = updated
+            prefs[settingsKey] = updated.toJson()
         }
+        updatedSnapshot?.let { FastNotificationPrefs.syncFromSettings(context, it) }
     }
 
     suspend fun resetAllSettings() {
+        val defaults = SonicSettings()
         context.sonicDataStore.edit { prefs ->
-            prefs[settingsKey] = SonicSettings().toJson()
+            prefs[settingsKey] = defaults.toJson()
             prefs[customThemeKey] = BuiltInThemes.liquidGlassAurora.toJson()
         }
+        FastNotificationPrefs.syncFromSettings(context, defaults)
     }
 }

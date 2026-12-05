@@ -1,16 +1,15 @@
 package com.example
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import androidx.work.Configuration
 import com.example.data.local.SonicDatabase
 import com.example.data.preferences.SettingsRepository
 import com.example.data.repository.SmsRepository
 import com.example.data.repository.ThemeRepository
-import com.example.notification.SonicNotificationManager
-import com.example.worker.MaintenanceWorker
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import com.example.diagnostics.PerformanceDiagnostics
+import com.example.domain.spam.SpamDetector
+import com.example.sms.contacts.ContactLookup
 
 class AppContainer(application: Application) {
     val database: SonicDatabase by lazy { SonicDatabase.getInstance(application) }
@@ -28,15 +27,28 @@ class SonicSmsApplication : Application(), Configuration.Provider {
         private set
 
     override val workManagerConfiguration: Configuration
-        get() = Configuration.Builder().build()
+        get() = Configuration.Builder()
+            .setMinimumLoggingLevel(android.util.Log.ERROR)
+            .build()
 
     override fun onCreate() {
+        PerformanceDiagnostics.markAppOnCreateStart()
         super.onCreate()
         container = AppContainer(this)
-        SonicNotificationManager.ensureChannelsCreated(this)
-        runCatching { MaintenanceWorker.schedulePeriodic(this) }
-        CoroutineScope(Dispatchers.IO).launch {
-            SonicDatabase.seedInitialData(container.database)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            SpamDetector.clearRegexCache()
+            ContactLookup.clearCache()
         }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        SpamDetector.clearRegexCache()
+        ContactLookup.clearCache()
     }
 }

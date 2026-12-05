@@ -16,6 +16,15 @@ data class ContactInfo(
 
 object ContactLookup {
 
+    private val lookupCache = object : LinkedHashMap<String, ContactInfo>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ContactInfo>?): Boolean = size > 32
+    }
+
+    @Synchronized
+    fun clearCache() {
+        lookupCache.clear()
+    }
+
     fun hasContactsPermission(context: Context): Boolean {
         return ContextCompat.checkSelfPermission(
             context,
@@ -44,7 +53,11 @@ object ContactLookup {
             )
         }
 
-        return try {
+        synchronized(this) {
+            lookupCache[clean]?.let { return it }
+        }
+
+        val resolved = try {
             val lookupUri = Uri.withAppendedPath(
                 ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
                 Uri.encode(clean)
@@ -70,6 +83,11 @@ object ContactLookup {
         } catch (_: Exception) {
             ContactInfo(clean, clean, null, false)
         }
+
+        synchronized(this) {
+            lookupCache[clean] = resolved
+        }
+        return resolved
     }
 
     fun loadAllContacts(context: Context, limit: Int = 150): List<ContactInfo> {

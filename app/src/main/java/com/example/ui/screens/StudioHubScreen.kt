@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +70,11 @@ fun StudioHubScreen(
     val totalMsgs by viewModel.totalMessageCount.collectAsStateWithLifecycle()
     val otpCount by viewModel.otpCount.collectAsStateWithLifecycle()
     val spamCount by viewModel.spamCount.collectAsStateWithLifecycle()
+    val diag by viewModel.diagnostics.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        viewModel.refreshDiagnostics()
+    }
 
     val modes = listOf(
         "liquid_glass" to "Liquid Glass",
@@ -114,16 +120,32 @@ fun StudioHubScreen(
 
             // Message Statistics Summary Card
             item {
-                LiquidGlassSurface(isHighlighted = true) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        StatMetric("Messages", totalMsgs.toString(), sonic.primary)
-                        StatMetric("OTPs", otpCount.toString(), Color(0xFF10B981))
-                        StatMetric("Spam Blocked", spamCount.toString(), Color(0xFFEF4444))
+                LiquidGlassSurface(
+                    isHighlighted = true,
+                    onClick = { onOpenSettingsSection("performance") }
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            StatMetric("Messages", totalMsgs.toString(), sonic.primary)
+                            StatMetric("OTPs", otpCount.toString(), Color(0xFF10B981))
+                            StatMetric("Spam Blocked", spamCount.toString(), Color(0xFFEF4444))
+                        }
+                        val mem = diag.memory
+                        val lat = diag.latency
+                        if (mem != null) {
+                            Spacer(Modifier.height(8.dp))
+                            val notifSummary = if ((lat?.lastNotifyLatencyMicros ?: 0L) > 0L) " • Notify ${lat?.lastNotifyLatencyMicros}µs" else ""
+                            Text(
+                                text = String.format(java.util.Locale.US, "Live RAM: %.1f MB PSS • %.1f MB Heap%s", mem.totalPssMb, mem.javaHeapMb, notifSummary),
+                                color = sonic.primary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.align(Alignment.CenterHorizontally)
+                            )
+                        }
                     }
                 }
             }

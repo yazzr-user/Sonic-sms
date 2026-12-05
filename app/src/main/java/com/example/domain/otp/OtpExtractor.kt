@@ -32,6 +32,11 @@ object OtpExtractor {
     private val candidateRegex = Regex("""\b([A-Za-z]{1,3}-\d{4,7}|\d{4,8}|(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{5,8})\b""")
     private val expiryMinutesRegex = Regex("""(?i)(?:valid\s+for|expires?\s+in|expiring\s+in)\s+(\d{1,3})\s*(min|mins|minute|minutes|sec|secs|second|seconds|hr|hrs|hour|hours)""")
     private val phoneLikeRegex = Regex("""(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}""")
+    private val explicitPattern = Regex("""(?i)\b([A-Z]-?\d{5,7}|\d{4,8})\s+is\s+your\b""")
+    private val yearTokenRegex = Regex("""20[2-3]\d""")
+    private val brandInBodyRegex = Regex("""(?i)\byour\s+([A-Z][A-Za-z0-9&.]{1,20})\s+(?:otp|verification|security|login|auth|passcode|code)\b""")
+    private val senderPrefixRegex = Regex("""^[A-Z]{2}-""")
+    private val genericBrandWords = setOf("one", "sms", "text", "account")
 
     fun extract(
         sender: String,
@@ -41,12 +46,8 @@ object OtpExtractor {
     ): OtpExtractionResult {
         val lowerBody = body.lowercase(Locale.US)
         val hasOtpKeyword = otpIntentKeywords.any { lowerBody.contains(it) }
-        if (!hasOtpKeyword) {
-            // Check explicit prefix formats like "G-123456 is your ..." or "123456 is your code"
-            val explicitPattern = Regex("""(?i)\b([A-Z]-?\d{5,7}|\d{4,8})\s+is\s+your\b""")
-            if (!explicitPattern.containsMatchIn(body)) {
-                return OtpExtractionResult(false, null, null, null, 0f)
-            }
+        if (!hasOtpKeyword && !explicitPattern.containsMatchIn(body)) {
+            return OtpExtractionResult(false, null, null, null, 0f)
         }
 
         val phoneMatches = phoneLikeRegex.findAll(body).map { it.range }.toList()
@@ -60,7 +61,7 @@ object OtpExtractor {
 
         for (match in matches) {
             val rawToken = match.value
-            val cleanToken = rawToken.replace(" ", "")
+            val cleanToken = if (rawToken.indexOf(' ') >= 0) rawToken.replace(" ", "") else rawToken
             // Skip tokens inside 10-digit phone numbers
             val insidePhone = phoneMatches.any { range ->
                 match.range.first >= range.first && match.range.last <= range.last && cleanToken.length >= 7
@@ -69,13 +70,13 @@ object OtpExtractor {
 
             // Skip pure words without digits (already ensured by regex, double check)
             if (cleanToken.none { it.isDigit() }) continue
-            // Skip common 4-digit years like 2024..2035 unless preceded by code keyword
-            val beforeText = lowerBody.substring(0, match.range.first)
-            val afterText = lowerBody.substring(match.range.last + 1)
-            val windowBefore = beforeText.takeLast(32)
-            val windowAfter = afterText.take(24)
+            val startIdx = match.range.first
+            val endIdx = match.range.last + 1
+            val windowBefore = lowerBody.substring((startIdx - 32).coerceAtLeast(0), startIdx)
+            val windowAfter = lowerBody.substring(endIdx, (endIdx + 24).coerceAtMost(lowerBody.length))
+            val beforeText = windowBefore
 
-            if (cleanToken.matches(Regex("""20[2-3]\d""")) &&
+            if (yearTokenRegex.matches(cleanToken) &&
                 !windowBefore.contains("code") &&
                 !windowBefore.contains("otp") &&
                 !windowBefore.contains("pin")
@@ -159,12 +160,11 @@ object OtpExtractor {
     }
 
     private fun inferIssuer(sender: String, body: String): String {
-        val brandInBody = Regex("""(?i)\byour\s+([A-Z][A-Za-z0-9&.]{1,20})\s+(?:otp|verification|security|login|auth|passcode|code)\b""")
-            .find(body)?.groupValues?.getOrNull(1)
-        if (!brandInBody.isNullOrBlank() && brandInBody.lowercase(Locale.US) !in setOf("one", "sms", "text", "account")) {
+        val brandInBody = brandInBodyRegex.find(body)?.groupValues?.getOrNull(1)
+        if (!brandInBody.isNullOrBlank() && brandInBody.lowercase(Locale.US) !in genericBrandWords) {
             return brandInBody
         }
-        val cleanSender = sender.replace(Regex("""^[A-Z]{2}-"""), "").trim()
+        val cleanSender = sender.replace(senderPrefixRegex, "").trim()
         return cleanSender.ifBlank { sender }
     }
 

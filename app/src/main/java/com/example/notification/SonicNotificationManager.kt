@@ -39,7 +39,8 @@ object SonicNotificationManager {
     const val CHANNEL_SPAM = "sonic_spam"
     const val CHANNEL_GENERAL = "sonic_general"
 
-    fun ensureChannelsCreated(context: Context) {
+    fun ensureChannelsCreated(context: Context, force: Boolean = false) {
+        if (!force && FastNotificationPrefs.areChannelsInitialized(context)) return
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
@@ -75,6 +76,7 @@ object SonicNotificationManager {
             NotificationChannel(CHANNEL_GENERAL, context.getString(R.string.channel_general_name), NotificationManager.IMPORTANCE_DEFAULT)
         )
         manager.createNotificationChannels(channels)
+        FastNotificationPrefs.markChannelsInitialized(context)
     }
 
     fun channelIdForCategory(categoryId: String, isSpam: Boolean): String {
@@ -90,6 +92,116 @@ object SonicNotificationManager {
         }
     }
 
+    /**
+     * Zero-DB, zero-ContactLookup, zero-DataStore ultra-fast notification path executed immediately
+     * when the SMS broadcast arrives.
+     */
+    fun notifyFastIncomingSms(
+        context: Context,
+        fast: FastNotificationPrefs.Snapshot,
+        sender: String,
+        body: String,
+        timestamp: Long,
+        threadId: Long
+    ): Boolean {
+        if (!fast.notificationsEnabled) return false
+        if (fast.blockedSenders.contains(sender.lowercase())) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                return false
+            }
+        }
+
+        ensureChannelsCreated(context)
+        val notifId = threadId.toInt()
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            putExtra(MainActivity.EXTRA_THREAD_ID, threadId)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val contentPendingIntent = PendingIntent.getActivity(context, notifId, openIntent, flags)
+
+        val displayTitle = if (fast.showSender) sender else "New Message"
+        val displayBody = if (fast.showPreview) body else "Tap to view message"
+        val accentColor = parseAccentColor(fast.accentHex)
+
+        val priority = when (fast.importance) {
+            "high" -> NotificationCompat.PRIORITY_HIGH
+            "low" -> NotificationCompat.PRIORITY_LOW
+            else -> NotificationCompat.PRIORITY_DEFAULT
+        }
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_PERSONAL)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(displayTitle)
+            .setContentText(displayBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(displayBody))
+            .setWhen(timestamp)
+            .setShowWhen(true)
+            .setColor(accentColor)
+            .setPriority(priority)
+            .setContentIntent(contentPendingIntent)
+            .setAutoCancel(true)
+            .setVisibility(
+                if (fast.lockScreenHide) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC
+            )
+
+        if (fast.grouping) {
+            builder.setGroup(GROUP_KEY_MESSAGES)
+        }
+        if (!fast.soundEnabled) {
+            builder.setSilent(true)
+        } else if (fast.customSoundUri != "default" && fast.customSoundUri.isNotBlank()) {
+            runCatching { Uri.parse(fast.customSoundUri) }.getOrNull()?.let { builder.setSound(it) }
+        }
+
+        if (fast.actionReply) {
+            val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY).setLabel("Reply to $displayTitle").build()
+            val replyPending = PendingIntent.getBroadcast(
+                context,
+                (notifId * 10) + 2,
+                Intent(context, NotificationActionReceiver::class.java).apply {
+                    action = NotificationActionReceiver.ACTION_REPLY
+                    putExtra(NotificationActionReceiver.EXTRA_ADDRESS, sender)
+                    putExtra(NotificationActionReceiver.EXTRA_THREAD_ID, threadId)
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            builder.addAction(
+                NotificationCompat.Action.Builder(0, context.getString(R.string.action_reply), replyPending)
+                    .addRemoteInput(remoteInput)
+                    .build()
+            )
+        }
+
+        if (fast.actionMarkRead) {
+            val markReadPending = PendingIntent.getBroadcast(
+                context,
+                (notifId * 10) + 3,
+                Intent(context, NotificationActionReceiver::class.java).apply {
+                    action = NotificationActionReceiver.ACTION_MARK_READ
+                    putExtra(NotificationActionReceiver.EXTRA_THREAD_ID, threadId)
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
+                },
+                flags
+            )
+            builder.addAction(0, context.getString(R.string.action_mark_read), markReadPending)
+        }
+
+        NotificationManagerCompat.from(context).notify(notifId, builder.build())
+
+        if (fast.vibrationEnabled && fast.vibrationPattern != "off") {
+            triggerCustomVibration(context, fast.vibrationPattern)
+        }
+        return true
+    }
+
+    /**
+     * Post-async enrichment: updates an already-displayed notification silently (setOnlyAlertOnce = true)
+     * with resolved Contact Name, Copy OTP action, or cancels if Spam/Profile/Automation silenced it.
+     */
     fun notifyIncomingMessage(
         context: Context,
         settings: SonicSettings,
@@ -99,7 +211,8 @@ object SonicNotificationManager {
         body: String,
         otpCode: String?,
         isSpam: Boolean,
-        overrideSoundUri: String? = null
+        overrideSoundUri: String? = null,
+        updateSilentlyInPlace: Boolean = false
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -107,28 +220,28 @@ object SonicNotificationManager {
             }
         }
 
-        // Respect Notification Profiles (Focus, Night, Work)
         val catId = category?.id ?: conversation.categoryId
-        when (settings.activeNotificationProfile) {
-            "Focus" -> if (catId in listOf(DefaultCategories.PROMOTIONS, DefaultCategories.OFFERS, DefaultCategories.SPAM)) return
-            "Night" -> if (catId !in listOf(DefaultCategories.OTP, DefaultCategories.ALERTS) && !conversation.isImportant) return
-            "Work" -> if (catId in listOf(DefaultCategories.PROMOTIONS, DefaultCategories.OFFERS)) return
+        val silencedByProfile = when (settings.activeNotificationProfile) {
+            "Focus" -> catId in listOf(DefaultCategories.PROMOTIONS, DefaultCategories.OFFERS, DefaultCategories.SPAM)
+            "Night" -> catId !in listOf(DefaultCategories.OTP, DefaultCategories.ALERTS) && !conversation.isImportant
+            "Work" -> catId in listOf(DefaultCategories.PROMOTIONS, DefaultCategories.OFFERS)
+            else -> false
+        }
+        if (silencedByProfile) {
+            if (updateSilentlyInPlace) cancelNotification(context, conversation.threadId.toInt())
+            return
         }
 
         ensureChannelsCreated(context)
         val channelId = channelIdForCategory(catId, isSpam)
+        val notifId = conversation.threadId.toInt()
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_THREAD_ID, conversation.threadId)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
-        val contentPendingIntent = PendingIntent.getActivity(
-            context,
-            conversation.threadId.toInt(),
-            openIntent,
-            flags
-        )
+        val contentPendingIntent = PendingIntent.getActivity(context, notifId, openIntent, flags)
 
         val displayTitle = if (settings.showSenderInNotification) conversation.displayName else "New Message"
         val displayBody = when {
@@ -137,9 +250,7 @@ object SonicNotificationManager {
             else -> body
         }
 
-        val accentColor = runCatching { Color.parseColor(settings.notificationAccentHex) }
-            .getOrDefault(Color.parseColor("#00E5FF"))
-
+        val accentColor = parseAccentColor(settings.notificationAccentHex)
         val priority = when {
             !otpCode.isNullOrBlank() && settings.otpHighPriorityNotification -> NotificationCompat.PRIORITY_MAX
             isSpam && settings.spamNotificationBehavior == "silent" -> NotificationCompat.PRIORITY_MIN
@@ -157,8 +268,9 @@ object SonicNotificationManager {
             .setPriority(priority)
             .setContentIntent(contentPendingIntent)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(updateSilentlyInPlace)
             .setVisibility(
-                if (settings.lockScreenHideContent || settings.otpHideInNotifications && !otpCode.isNullOrBlank()) {
+                if (settings.lockScreenHideContent || (settings.otpHideInNotifications && !otpCode.isNullOrBlank())) {
                     NotificationCompat.VISIBILITY_PRIVATE
                 } else {
                     NotificationCompat.VISIBILITY_PUBLIC
@@ -169,9 +281,7 @@ object SonicNotificationManager {
             builder.setGroup(GROUP_KEY_MESSAGES)
         }
 
-        if (isSpam && settings.spamNotificationBehavior == "silent") {
-            builder.setSilent(true)
-        } else if (!settings.soundEnabled) {
+        if (updateSilentlyInPlace || (isSpam && settings.spamNotificationBehavior == "silent") || !settings.soundEnabled) {
             builder.setSilent(true)
         } else {
             val soundToPlay = overrideSoundUri ?: category?.soundUri ?: settings.customSoundUri
@@ -180,7 +290,6 @@ object SonicNotificationManager {
             }
         }
 
-        // Action: Copy OTP
         if (!otpCode.isNullOrBlank() && settings.otpShowNotificationCopyAction && settings.actionCopyOtpEnabled) {
             val copyOtpIntent = PendingIntent.getBroadcast(
                 context,
@@ -189,7 +298,7 @@ object SonicNotificationManager {
                     action = NotificationActionReceiver.ACTION_COPY_OTP
                     putExtra(NotificationActionReceiver.EXTRA_OTP_CODE, otpCode)
                     putExtra(NotificationActionReceiver.EXTRA_THREAD_ID, conversation.threadId)
-                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, conversation.threadId.toInt())
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
                 },
                 flags
             )
@@ -197,7 +306,6 @@ object SonicNotificationManager {
             builder.addAction(0, label, copyOtpIntent)
         }
 
-        // Action: Inline Reply
         if (settings.actionReplyEnabled && !isSpam) {
             val remoteInput = RemoteInput.Builder(KEY_TEXT_REPLY)
                 .setLabel("Reply to ${conversation.displayName}")
@@ -209,17 +317,17 @@ object SonicNotificationManager {
                     action = NotificationActionReceiver.ACTION_REPLY
                     putExtra(NotificationActionReceiver.EXTRA_ADDRESS, conversation.address)
                     putExtra(NotificationActionReceiver.EXTRA_THREAD_ID, conversation.threadId)
-                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, conversation.threadId.toInt())
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
             )
-            val replyAction = NotificationCompat.Action.Builder(0, context.getString(R.string.action_reply), replyPendingIntent)
-                .addRemoteInput(remoteInput)
-                .build()
-            builder.addAction(replyAction)
+            builder.addAction(
+                NotificationCompat.Action.Builder(0, context.getString(R.string.action_reply), replyPendingIntent)
+                    .addRemoteInput(remoteInput)
+                    .build()
+            )
         }
 
-        // Action: Mark as Read
         if (settings.actionMarkReadEnabled) {
             val markReadIntent = PendingIntent.getBroadcast(
                 context,
@@ -227,14 +335,13 @@ object SonicNotificationManager {
                 Intent(context, NotificationActionReceiver::class.java).apply {
                     action = NotificationActionReceiver.ACTION_MARK_READ
                     putExtra(NotificationActionReceiver.EXTRA_THREAD_ID, conversation.threadId)
-                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, conversation.threadId.toInt())
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
                 },
                 flags
             )
             builder.addAction(0, context.getString(R.string.action_mark_read), markReadIntent)
         }
 
-        // Action: Copy Message
         if (settings.actionCopyMessageEnabled && otpCode.isNullOrBlank()) {
             val copyMsgIntent = PendingIntent.getBroadcast(
                 context,
@@ -242,14 +349,13 @@ object SonicNotificationManager {
                 Intent(context, NotificationActionReceiver::class.java).apply {
                     action = NotificationActionReceiver.ACTION_COPY_MESSAGE
                     putExtra(NotificationActionReceiver.EXTRA_MESSAGE_BODY, body)
-                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, conversation.threadId.toInt())
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
                 },
                 flags
             )
             builder.addAction(0, context.getString(R.string.action_copy_message), copyMsgIntent)
         }
 
-        // Action: Delete
         if (settings.actionDeleteEnabled) {
             val deleteIntent = PendingIntent.getBroadcast(
                 context,
@@ -257,16 +363,16 @@ object SonicNotificationManager {
                 Intent(context, NotificationActionReceiver::class.java).apply {
                     action = NotificationActionReceiver.ACTION_DELETE_MESSAGE
                     putExtra(NotificationActionReceiver.EXTRA_MESSAGE_ID, messageId)
-                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, conversation.threadId.toInt())
+                    putExtra(NotificationActionReceiver.EXTRA_NOTIFICATION_ID, notifId)
                 },
                 flags
             )
             builder.addAction(0, context.getString(R.string.action_delete), deleteIntent)
         }
 
-        NotificationManagerCompat.from(context).notify(conversation.threadId.toInt(), builder.build())
+        NotificationManagerCompat.from(context).notify(notifId, builder.build())
 
-        if (settings.vibrationEnabled && !(isSpam && settings.spamNotificationBehavior == "silent")) {
+        if (!updateSilentlyInPlace && settings.vibrationEnabled && !(isSpam && settings.spamNotificationBehavior == "silent")) {
             val patternKey = if (!otpCode.isNullOrBlank()) settings.otpVibrationPattern else (category?.vibrationPattern ?: settings.vibrationPattern)
             triggerCustomVibration(context, patternKey)
         }
@@ -295,5 +401,13 @@ object SonicNotificationManager {
 
     fun cancelNotification(context: Context, notificationId: Int) {
         NotificationManagerCompat.from(context).cancel(notificationId)
+    }
+
+    private fun parseAccentColor(hex: String): Int {
+        return try {
+            Color.parseColor(hex)
+        } catch (_: Exception) {
+            0xFF00E5FF.toInt()
+        }
     }
 }

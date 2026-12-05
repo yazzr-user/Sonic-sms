@@ -110,6 +110,7 @@ fun ConversationScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val conversation by viewModel.observeConversation(threadId).collectAsStateWithLifecycle(initialValue = null)
     val messages by viewModel.observeMessagesForThread(threadId).collectAsStateWithLifecycle(initialValue = emptyList())
+    val threadLimit by viewModel.threadMessageLimit.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val templates by viewModel.templates.collectAsStateWithLifecycle()
     val activeSims by viewModel.activeSims.collectAsStateWithLifecycle()
@@ -126,6 +127,10 @@ fun ConversationScreen(
     var linkWarningUrl by remember { mutableStateOf<String?>(null) }
     var activeMessageMenu by remember { mutableStateOf<MessageEntity?>(null) }
     val selectedMessageIds = remember { mutableStateListOf<Long>() }
+
+    LaunchedEffect(threadId) {
+        viewModel.resetThreadPagination()
+    }
 
     LaunchedEffect(threadId, settings.markReadOnOpen) {
         if (settings.markReadOnOpen) {
@@ -318,6 +323,20 @@ fun ConversationScreen(
                         if (isSelected) selectedMessageIds.remove(msg.id) else selectedMessageIds.add(msg.id)
                     }
                 )
+            }
+            if (messages.size >= threadLimit) {
+                item(key = "load_older_messages") {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                    ) {
+                        OutlinedButton(onClick = { viewModel.loadMoreMessagesForThread() }) {
+                            Text("Load Earlier Messages (+60)")
+                        }
+                    }
+                }
             }
         }
 

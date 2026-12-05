@@ -541,27 +541,30 @@ fun SettingsSectionScreen(
                 }
 
                 "performance" -> item {
-                    LiquidGlassSurface {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SettingsSwitchRow(
-                                "Low Performance Mode",
-                                "Disables blur, heavy drop shadows, and transitions for 4GB RAM devices.",
-                                settings.lowPerformanceMode
-                            ) { v -> viewModel.updateSettings { it.copy(lowPerformanceMode = v) } }
-                            SettingsSwitchRow("Automatic Cache Cleanup", null, settings.autoCacheCleanupEnabled) { v ->
-                                viewModel.updateSettings { it.copy(autoCacheCleanupEnabled = v) }
-                            }
-                            Text("Inbox Page Size (${settings.paginationPageSize} conversations)", fontWeight = FontWeight.SemiBold, color = sonic.onSurface)
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(listOf(25, 40, 60, 100)) { size ->
-                                    FilterChip(
-                                        selected = settings.paginationPageSize == size,
-                                        onClick = { viewModel.updateSettings { it.copy(paginationPageSize = size) } },
-                                        label = { Text("$size") }
-                                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        LiquidGlassSurface {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                SettingsSwitchRow(
+                                    "Low Performance Mode",
+                                    "Disables blur, heavy drop shadows, and transitions for 4GB RAM devices.",
+                                    settings.lowPerformanceMode
+                                ) { v -> viewModel.updateSettings { it.copy(lowPerformanceMode = v) } }
+                                SettingsSwitchRow("Automatic Cache Cleanup", null, settings.autoCacheCleanupEnabled) { v ->
+                                    viewModel.updateSettings { it.copy(autoCacheCleanupEnabled = v) }
+                                }
+                                Text("Inbox Page Size (${settings.paginationPageSize} conversations)", fontWeight = FontWeight.SemiBold, color = sonic.onSurface)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(listOf(25, 40, 60, 100)) { size ->
+                                        FilterChip(
+                                            selected = settings.paginationPageSize == size,
+                                            onClick = { viewModel.updateSettings { it.copy(paginationPageSize = size) } },
+                                            label = { Text("$size") }
+                                        )
+                                    }
                                 }
                             }
                         }
+                        PerformanceDiagnosticsCard(viewModel = viewModel)
                     }
                 }
 

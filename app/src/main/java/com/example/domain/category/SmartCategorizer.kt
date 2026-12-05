@@ -66,8 +66,6 @@ object SmartCategorizer {
             return CategorizationResult(DefaultCategories.PERSONAL, amount)
         }
 
-        val lowerBody = body.lowercase(Locale.US)
-
         if (spamResult.isSpam) {
             return CategorizationResult(DefaultCategories.SPAM, amount)
         }
@@ -79,6 +77,8 @@ object SmartCategorizer {
         if (spamResult.isSuspicious) {
             return CategorizationResult(DefaultCategories.SUSPICIOUS, amount)
         }
+
+        val lowerBody = body.lowercase(Locale.US)
 
         val category = when {
             transactionKeywords.any { lowerBody.contains(it) } && (amount != null || bankingKeywords.any { lowerBody.contains(it) }) ->

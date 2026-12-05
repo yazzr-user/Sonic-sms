@@ -1,5 +1,6 @@
 package com.example.ui.theme
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -56,6 +57,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -96,7 +98,10 @@ fun SonicWallpaperBackground(
         value = if (key == "custom_uri" && customUri.isNotBlank()) {
             withContext(Dispatchers.IO) {
                 runCatching {
-                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = 2
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    }
                     context.contentResolver.openInputStream(Uri.parse(customUri))?.use { stream ->
                         BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
                     }
@@ -107,8 +112,8 @@ fun SonicWallpaperBackground(
         }
     }
 
-    val blurModifier = if (!sonic.lowPerformanceMode && sonic.effectiveBlurDp > 1f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        Modifier.blur((sonic.effectiveBlurDp * 0.25f).dp)
+    val blurModifier = if (!sonic.lowPerformanceMode && sonic.effectiveBlurDp > 2f && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        Modifier.blur((sonic.effectiveBlurDp * 0.2f).coerceAtMost(8f).dp)
     } else {
         Modifier
     }
@@ -186,43 +191,52 @@ fun LiquidGlassSurface(
 ) {
     val sonic = LocalSonicTheme.current
     val cfg = sonic.config
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
 
-    val bgBrush = when (cfg.cardStyle) {
-        "flat" -> Brush.linearGradient(listOf(sonic.glassSurface, sonic.glassSurface))
-        "outline" -> Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
-        else -> {
-            val topAlpha = (cfg.glassOpacity * cfg.surfaceTransparency).coerceIn(0.08f, 0.94f)
-            val botAlpha = (topAlpha * 0.65f).coerceIn(0.05f, 0.90f)
-            val base = if (cfg.isDark) Color(0xFF1A2844) else Color.White
+    val bgBrush = remember(
+        cfg.cardStyle, cfg.glassOpacity, cfg.surfaceTransparency, cfg.isDark,
+        sonic.glassSurface, isHighlighted
+    ) {
+        when (cfg.cardStyle) {
+            "flat" -> Brush.linearGradient(listOf(sonic.glassSurface, sonic.glassSurface))
+            "outline" -> Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+            else -> {
+                val topAlpha = (cfg.glassOpacity * cfg.surfaceTransparency).coerceIn(0.08f, 0.94f)
+                val botAlpha = (topAlpha * 0.65f).coerceIn(0.05f, 0.90f)
+                val base = if (cfg.isDark) Color(0xFF1A2844) else Color.White
+                Brush.linearGradient(
+                    listOf(
+                        base.copy(alpha = if (isHighlighted) (topAlpha + 0.14f).coerceAtMost(0.95f) else topAlpha),
+                        base.copy(alpha = botAlpha)
+                    )
+                )
+            }
+        }
+    }
+
+    val borderBrush = remember(
+        isHighlighted, cfg.borderStyle, sonic.primary, sonic.secondary, sonic.glassBorder
+    ) {
+        if (isHighlighted) {
+            Brush.linearGradient(listOf(sonic.primary.copy(alpha = 0.85f), sonic.secondary.copy(alpha = 0.55f)))
+        } else if (cfg.borderStyle == "none") {
+            Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+        } else {
             Brush.linearGradient(
                 listOf(
-                    base.copy(alpha = if (isHighlighted) (topAlpha + 0.14f).coerceAtMost(0.95f) else topAlpha),
-                    base.copy(alpha = botAlpha)
+                    sonic.glassBorder,
+                    sonic.glassBorder.copy(alpha = (sonic.glassBorder.alpha * 0.35f))
                 )
             )
         }
     }
 
-    val borderBrush = if (isHighlighted) {
-        Brush.linearGradient(listOf(sonic.primary.copy(alpha = 0.85f), sonic.secondary.copy(alpha = 0.55f)))
-    } else if (cfg.borderStyle == "none") {
-        Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
-    } else {
-        Brush.linearGradient(
-            listOf(
-                sonic.glassBorder,
-                sonic.glassBorder.copy(alpha = (sonic.glassBorder.alpha * 0.35f))
-            )
-        )
-    }
-
-    val shadowMod = if (!sonic.lowPerformanceMode && sonic.effectiveShadowAlpha > 0.05f && cfg.cardStyle != "flat") {
+    val shadowMod = if (!sonic.lowPerformanceMode && sonic.effectiveShadowAlpha >= 0.15f && cfg.cardStyle != "flat") {
         Modifier.shadow(
-            elevation = (10f * sonic.effectiveShadowAlpha).dp,
+            elevation = (8f * sonic.effectiveShadowAlpha).dp,
             shape = shape,
-            ambientColor = sonic.primary.copy(alpha = 0.20f),
-            spotColor = Color.Black.copy(alpha = 0.35f)
+            ambientColor = sonic.primary.copy(alpha = 0.18f),
+            spotColor = Color.Black.copy(alpha = 0.32f)
         )
     } else {
         Modifier

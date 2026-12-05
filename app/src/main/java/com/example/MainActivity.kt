@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -45,6 +46,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.diagnostics.PerformanceDiagnostics
+import com.example.notification.SonicNotificationManager
+import com.example.worker.MaintenanceWorker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import com.example.ui.screens.AutomationScreen
 import com.example.ui.screens.ComposeScreen
 import com.example.ui.screens.ConversationScreen
@@ -87,12 +93,14 @@ class MainActivity : FragmentActivity() {
 
     private var launchThreadId by mutableStateOf<Long?>(null)
     private var launchSendText by mutableStateOf<String?>(null)
+    private var warmResumeStartNs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         parseIntent(intent)
 
+        val isColdLaunch = savedInstanceState == null
         setContent {
             val viewModel: SonicViewModel = viewModel()
             SonicSmsAppRoot(
@@ -104,6 +112,30 @@ class MainActivity : FragmentActivity() {
                     launchSendText = null
                 }
             )
+        }
+
+        window.decorView.post {
+            PerformanceDiagnostics.markActivityFirstFrame(isColdLaunch)
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            SonicNotificationManager.ensureChannelsCreated(applicationContext)
+            runCatching { MaintenanceWorker.schedulePeriodic(applicationContext) }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        warmResumeStartNs = System.nanoTime()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val startNs = warmResumeStartNs
+        if (startNs > 0L) {
+            window.decorView.post {
+                PerformanceDiagnostics.markWarmResume(startNs)
+            }
+            warmResumeStartNs = 0L
         }
     }
 

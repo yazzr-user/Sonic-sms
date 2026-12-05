@@ -113,6 +113,7 @@ fun InboxScreen(
     val deletedMessages by viewModel.deletedMessages.collectAsStateWithLifecycle()
     val searchMatchingMessages by viewModel.searchMatchingMessages.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()
+    val categoryMap = remember(categories) { categories.associateBy { it.id } }
     val categoryCounts by viewModel.categoryCounts.collectAsStateWithLifecycle()
     val isDefaultSms by viewModel.isDefaultSmsApp.collectAsStateWithLifecycle()
     val isVaultUnlocked by viewModel.isPrivateVaultUnlocked.collectAsStateWithLifecycle()
@@ -411,7 +412,7 @@ fun InboxScreen(
                             }
                         } else {
                             items(conversations, key = { it.threadId }) { conv ->
-                                val cat = categories.firstOrNull { it.id == conv.categoryId }
+                                val cat = categoryMap[conv.categoryId]
                                 val catColor = parseHexColor(
                                     cat?.let { sonic.config.categoryColorOverrides[it.id] ?: it.colorHex } ?: "#38BDF8",
                                     sonic.primary
@@ -782,13 +783,24 @@ fun EmptyFolderCard(title: String, subtitle: String) {
     }
 }
 
-fun formatTimestamp(timestamp: Long, is24h: Boolean): String {
-    val now = System.currentTimeMillis()
-    val diffDays = (now - timestamp) / (24 * 3600_000L)
-    val pattern = when {
-        diffDays < 1 -> if (is24h) "HH:mm" else "h:mm a"
-        diffDays < 7 -> if (is24h) "EEE HH:mm" else "EEE h:mm a"
-        else -> "MMM d"
+private object TimestampFormatterCache {
+    private val fmt24SameDay = ThreadLocal.withInitial { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    private val fmt12SameDay = ThreadLocal.withInitial { SimpleDateFormat("h:mm a", Locale.getDefault()) }
+    private val fmt24Week = ThreadLocal.withInitial { SimpleDateFormat("EEE HH:mm", Locale.getDefault()) }
+    private val fmt12Week = ThreadLocal.withInitial { SimpleDateFormat("EEE h:mm a", Locale.getDefault()) }
+    private val fmtMonthDay = ThreadLocal.withInitial { SimpleDateFormat("MMM d", Locale.getDefault()) }
+
+    fun format(timestamp: Long, is24h: Boolean): String {
+        val diffDays = (System.currentTimeMillis() - timestamp) / (24 * 3600_000L)
+        val df = when {
+            diffDays < 1 -> if (is24h) fmt24SameDay.get() else fmt12SameDay.get()
+            diffDays < 7 -> if (is24h) fmt24Week.get() else fmt12Week.get()
+            else -> fmtMonthDay.get()
+        }
+        return df?.format(Date(timestamp)) ?: ""
     }
-    return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(timestamp))
+}
+
+fun formatTimestamp(timestamp: Long, is24h: Boolean): String {
+    return TimestampFormatterCache.format(timestamp, is24h)
 }

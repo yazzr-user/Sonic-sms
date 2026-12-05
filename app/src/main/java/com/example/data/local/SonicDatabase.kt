@@ -73,12 +73,19 @@ abstract class SonicDatabase : RoomDatabase() {
                 SonicDatabase::class.java,
                 "sonic_sms.db"
             )
+                .setJournalMode(JournalMode.WRITE_AHEAD_LOGGING)
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)
                         CoroutineScope(Dispatchers.IO).launch {
                             seedInitialData(getInstance(appContext))
                         }
+                    }
+
+                    override fun onOpen(db: SupportSQLiteDatabase) {
+                        super.onOpen(db)
+                        // Bound SQLite page cache to ~1 MB to minimize native heap footprint on low-RAM devices
+                        runCatching { db.execSQL("PRAGMA cache_size = -1000") }
                     }
                 })
                 .build()
@@ -87,16 +94,16 @@ abstract class SonicDatabase : RoomDatabase() {
         suspend fun seedInitialData(db: SonicDatabase) {
             if (db.categoryDao().getAllSnapshot().isEmpty()) {
                 db.categoryDao().upsertAll(DefaultCategories.all)
-            }
-            db.themeDao().upsertAll(BuiltInThemes.allEntities())
-            db.templateDao().insertAll(
-                listOf(
-                    TemplateEntity(title = "On my way", body = "On my way! Be there in 10 minutes.", isQuickReply = true),
-                    TemplateEntity(title = "Call back", body = "In a meeting right now. I'll call you back shortly.", isQuickReply = true),
-                    TemplateEntity(title = "Thanks!", body = "Got it, thank you!", isQuickReply = true),
-                    TemplateEntity(title = "Confirm OTP", body = "I received the verification code and completed login.", isQuickReply = false)
+                db.themeDao().upsertAll(BuiltInThemes.allEntities())
+                db.templateDao().insertAll(
+                    listOf(
+                        TemplateEntity(title = "On my way", body = "On my way! Be there in 10 minutes.", isQuickReply = true),
+                        TemplateEntity(title = "Call back", body = "In a meeting right now. I'll call you back shortly.", isQuickReply = true),
+                        TemplateEntity(title = "Thanks!", body = "Got it, thank you!", isQuickReply = true),
+                        TemplateEntity(title = "Confirm OTP", body = "I received the verification code and completed login.", isQuickReply = false)
+                    )
                 )
-            )
+            }
         }
     }
 }

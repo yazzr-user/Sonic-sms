@@ -7,6 +7,10 @@ import android.content.Intent
 import android.provider.Telephony
 import com.example.SonicSmsApplication
 import com.example.data.local.entity.MessageEntity
+import com.example.data.repository.SmsRepository
+import com.example.diagnostics.PerformanceDiagnostics
+import com.example.notification.FastNotificationPrefs
+import com.example.notification.SonicNotificationManager
 import com.example.sms.DefaultSmsHelper
 import com.example.sms.SmsTransport
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +19,9 @@ import kotlinx.coroutines.launch
 
 class SmsDeliverReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val rxStartNs = System.nanoTime()
+        val rxEpochMs = System.currentTimeMillis()
+
         val action = intent.action ?: return
         val isDefault = DefaultSmsHelper.isDefaultSmsApp(context)
 
@@ -26,32 +33,66 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         if (messages.isNullOrEmpty()) return
 
         val simSlot = intent.getIntExtra("slot", intent.getIntExtra("android.telephony.extra.SLOT_INDEX", -1))
-        val groupedBySender = LinkedHashMap<String, StringBuilder>()
-        var timestamp = System.currentTimeMillis()
+        val fastPrefs = FastNotificationPrefs.readSnapshot(context)
 
-        for (sms in messages) {
+        // Fast-path PDU merge: zero-allocation path for common single-part SMS
+        val mergedMessages: List<Triple<String, String, Long>> = if (messages.size == 1) {
+            val sms = messages[0]
             val sender = sms.displayOriginatingAddress ?: sms.originatingAddress ?: "Unknown"
-            timestamp = sms.timestampMillis.takeIf { it > 0 } ?: timestamp
-            groupedBySender.getOrPut(sender) { StringBuilder() }.append(sms.displayMessageBody ?: "")
+            val body = sms.displayMessageBody ?: ""
+            val ts = sms.timestampMillis.takeIf { it > 0 } ?: rxEpochMs
+            listOf(Triple(sender, body, ts))
+        } else {
+            val grouped = LinkedHashMap<String, StringBuilder>(2)
+            var ts = rxEpochMs
+            for (sms in messages) {
+                val sender = sms.displayOriginatingAddress ?: sms.originatingAddress ?: "Unknown"
+                ts = sms.timestampMillis.takeIf { it > 0 } ?: ts
+                grouped.getOrPut(sender) { StringBuilder() }.append(sms.displayMessageBody ?: "")
+            }
+            grouped.entries.map { Triple(it.key, it.value.toString(), ts) }
         }
 
+        // PRIORITY 1: Post notification IMMEDIATELY before touching Room DB, Contacts, OTP, Spam, or UI!
+        var postedFastNotif = false
+        for ((sender, body, ts) in mergedMessages) {
+            val normalized = SmsRepository.normalizeAddress(sender)
+            val threadId = SmsRepository.stableThreadIdForAddress(normalized)
+            val posted = SonicNotificationManager.notifyFastIncomingSms(
+                context = context,
+                fast = fastPrefs,
+                sender = normalized,
+                body = body,
+                timestamp = ts,
+                threadId = threadId
+            )
+            if (posted) postedFastNotif = true
+        }
+
+        val notifyElapsedMicros = ((System.nanoTime() - rxStartNs) / 1000L).coerceAtLeast(1L)
+        PerformanceDiagnostics.recordNotificationLatency(context, rxEpochMs, notifyElapsedMicros)
+
+        // PRIORITY 2: Offload Telephony write, OTP, Spam, Categorization, Automation & Room DB asynchronously
         val app = context.applicationContext as? SonicSmsApplication ?: return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
+            val asyncStartNs = System.nanoTime()
             try {
-                for ((sender, bodyBuilder) in groupedBySender) {
-                    val fullBody = bodyBuilder.toString()
+                for ((sender, body, ts) in mergedMessages) {
                     if (isDefault) {
-                        SmsTransport.writeReceivedToTelephonyProvider(context, sender, fullBody, timestamp)
+                        SmsTransport.writeReceivedToTelephonyProvider(context, sender, body, ts)
                     }
                     app.container.smsRepository.processIncomingSms(
                         sender = sender,
-                        body = fullBody,
-                        timestamp = timestamp,
-                        simSlot = simSlot
+                        body = body,
+                        timestamp = ts,
+                        simSlot = simSlot,
+                        prePostedFastNotification = postedFastNotif
                     )
                 }
             } finally {
+                val asyncMs = ((System.nanoTime() - asyncStartNs) / 1_000_000L).coerceAtLeast(1L)
+                PerformanceDiagnostics.recordAsyncPipelineDuration(context, asyncMs)
                 pending.finish()
             }
         }
@@ -60,7 +101,6 @@ class SmsDeliverReceiver : BroadcastReceiver() {
 
 class MmsWapPushReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        // Required receiver component for Android Default SMS Role eligibility.
         if (intent.action != Telephony.Sms.Intents.WAP_PUSH_DELIVER_ACTION) return
     }
 }

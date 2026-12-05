@@ -16,6 +16,10 @@ import com.example.data.local.entity.SpamRuleEntity
 import com.example.data.local.entity.TemplateEntity
 import com.example.data.local.entity.ThemeEntity
 import com.example.data.preferences.SonicSettings
+import com.example.diagnostics.LatencySnapshot
+import com.example.diagnostics.MemorySnapshot
+import com.example.diagnostics.PerformanceDiagnostics
+import com.example.diagnostics.PowerSnapshot
 import com.example.domain.automation.AutomationAction
 import com.example.domain.automation.AutomationCondition
 import com.example.domain.automation.AutomationContext
@@ -26,6 +30,7 @@ import com.example.domain.category.SmartCategorizer
 import com.example.domain.otp.OtpExtractor
 import com.example.domain.spam.SpamDetector
 import com.example.domain.theme.SonicThemeConfig
+import com.example.notification.FastNotificationPrefs
 import com.example.security.SecurityManager
 import com.example.sms.DefaultSmsHelper
 import com.example.sms.SimHelper
@@ -41,10 +46,29 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+data class LiveBenchmarkReport(
+    val engineBatchCount: Int,
+    val engineTotalMs: Float,
+    val engineAvgMicros: Float,
+    val fastPrefReadMicros: Float,
+    val dbQueryMs: Float,
+    val postBenchmarkPssMb: Float,
+    val postBenchmarkJavaHeapMb: Float
+)
+
+data class DiagnosticsUiState(
+    val memory: MemorySnapshot? = null,
+    val latency: LatencySnapshot? = null,
+    val power: PowerSnapshot? = null,
+    val benchmark: LiveBenchmarkReport? = null,
+    val isRunningBenchmark: Boolean = false
+)
 
 enum class InboxFolder(val label: String) {
     INBOX("Inbox"),
@@ -79,6 +103,8 @@ class SonicViewModel(application: Application) : AndroidViewModel(application) {
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _pageMultiplier = MutableStateFlow(1)
+    private val _threadMessageLimit = MutableStateFlow(60)
+    val threadMessageLimit: StateFlow<Int> = _threadMessageLimit.asStateFlow()
 
     private val _otpSearchQuery = MutableStateFlow("")
     val otpSearchQuery: StateFlow<String> = _otpSearchQuery.asStateFlow()
@@ -91,6 +117,7 @@ class SonicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _contacts = MutableStateFlow<List<ContactInfo>>(emptyList())
     val contacts: StateFlow<List<ContactInfo>> = _contacts.asStateFlow()
+    private var contactsLoaded = false
 
     private val _isUnlocked = MutableStateFlow(false)
     val isUnlocked: StateFlow<Boolean> = _isUnlocked.asStateFlow()
@@ -100,6 +127,9 @@ class SonicViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow(DiagnosticsUiState())
+    val diagnostics: StateFlow<DiagnosticsUiState> = _diagnostics.asStateFlow()
 
     val categories: StateFlow<List<CategoryEntity>> = smsRepo.observeCategories()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -191,12 +221,82 @@ class SonicViewModel(application: Application) : AndroidViewModel(application) {
         _isDefaultSmsApp.value = DefaultSmsHelper.isDefaultSmsApp(app)
         viewModelScope.launch(Dispatchers.IO) {
             _activeSims.value = SimHelper.getActiveSims(app)
-            if (ContactLookup.hasContactsPermission(app)) {
-                _contacts.value = ContactLookup.loadAllContacts(app)
-            }
             if (DefaultSmsHelper.hasReadSmsPermission(app)) {
                 smsRepo.syncFromSystemTelephony()
             }
+        }
+    }
+
+    fun ensureContactsLoaded() {
+        if (contactsLoaded) return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (ContactLookup.hasContactsPermission(app)) {
+                _contacts.value = ContactLookup.loadAllContacts(app)
+                contactsLoaded = true
+            }
+        }
+    }
+
+    fun refreshDiagnostics() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _diagnostics.value = _diagnostics.value.copy(
+                memory = PerformanceDiagnostics.captureMemorySnapshot(app),
+                latency = PerformanceDiagnostics.captureLatencySnapshot(app),
+                power = PerformanceDiagnostics.capturePowerSnapshot(app)
+            )
+        }
+    }
+
+    fun runLivePerformanceBenchmark() {
+        if (_diagnostics.value.isRunningBenchmark) return
+        viewModelScope.launch(Dispatchers.Default) {
+            _diagnostics.value = _diagnostics.value.copy(isRunningBenchmark = true)
+            val samples = listOf(
+                "AMZNIN" to "Your Amazon OTP is 648291. Valid for 10 minutes. Do not share with anyone.",
+                "HDFCBK" to "Alert: Rs.4,500 debited from A/c XX8841 via UPI Ref 32910421. Avl bal Rs.42,100.",
+                "+15551234567" to "Hey! Are we still on for coffee around 4pm today?",
+                "PROMO-AD" to "MEGA SALE 60% OFF! Click http://bit.ly/deal-xyz to claim prize now! Reply STOP",
+                "DELIVR" to "Your package #AWB99210 is out for delivery today."
+            )
+            val iterations = 500
+            val engineStart = System.nanoTime()
+            for (i in 0 until iterations) {
+                val (sender, body) = samples[i % samples.size]
+                val otp = OtpExtractor.extract(sender, body)
+                val spam = SpamDetector.analyze(sender, body, isKnownContact = (i % 5 == 2), recentDuplicateCount = 0, customRules = emptyList())
+                SmartCategorizer.categorize(sender, body, (i % 5 == 2), otp, spam, true, true, true)
+            }
+            val engineTotalNs = (System.nanoTime() - engineStart).coerceAtLeast(1L)
+
+            val prefStart = System.nanoTime()
+            for (i in 0 until 20) {
+                FastNotificationPrefs.readSnapshot(app)
+            }
+            val prefAvgUs = ((System.nanoTime() - prefStart) / 20_000f)
+
+            val dbStart = System.nanoTime()
+            smsRepo.observeInbox("all", 40).first()
+            val dbMs = (System.nanoTime() - dbStart) / 1_000_000f
+
+            val mem = PerformanceDiagnostics.captureMemorySnapshot(app)
+            val lat = PerformanceDiagnostics.captureLatencySnapshot(app)
+            val pwr = PerformanceDiagnostics.capturePowerSnapshot(app)
+
+            _diagnostics.value = DiagnosticsUiState(
+                memory = mem,
+                latency = lat,
+                power = pwr,
+                benchmark = LiveBenchmarkReport(
+                    engineBatchCount = iterations,
+                    engineTotalMs = engineTotalNs / 1_000_000f,
+                    engineAvgMicros = (engineTotalNs / iterations) / 1_000f,
+                    fastPrefReadMicros = prefAvgUs,
+                    dbQueryMs = dbMs,
+                    postBenchmarkPssMb = mem.totalPssMb,
+                    postBenchmarkJavaHeapMb = mem.javaHeapMb
+                ),
+                isRunningBenchmark = false
+            )
         }
     }
 
@@ -227,11 +327,19 @@ class SonicViewModel(application: Application) : AndroidViewModel(application) {
         _pageMultiplier.value += 1
     }
 
+    fun resetThreadPagination() {
+        _threadMessageLimit.value = 60
+    }
+
+    fun loadMoreMessagesForThread() {
+        _threadMessageLimit.value += 60
+    }
+
     fun observeConversation(threadId: Long): Flow<ConversationEntity?> =
         smsRepo.observeConversation(threadId)
 
     fun observeMessagesForThread(threadId: Long): Flow<List<MessageEntity>> =
-        smsRepo.observeMessages(threadId)
+        _threadMessageLimit.flatMapLatest { limit -> smsRepo.observeMessages(threadId, limit) }
 
     fun sendSms(address: String, body: String, simSlot: Int = -1, existingThreadId: Long? = null, onSent: (Long) -> Unit = {}) {
         viewModelScope.launch {

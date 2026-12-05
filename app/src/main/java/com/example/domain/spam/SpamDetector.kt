@@ -20,6 +20,23 @@ object SpamDetector {
     )
     private val suspiciousTlds = setOf(".xyz", ".top", ".click", ".loan", ".tk", ".ml", ".ga", ".cf", ".gq")
 
+    private val customRegexCache = object : LinkedHashMap<String, Regex>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Regex>?): Boolean = size > 32
+    }
+
+    @Synchronized
+    fun clearRegexCache() {
+        customRegexCache.clear()
+    }
+
+    @Synchronized
+    private fun getCompiledRegex(pattern: String): Regex? {
+        customRegexCache[pattern]?.let { return it }
+        return runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()?.also {
+            customRegexCache[pattern] = it
+        }
+    }
+
     private val phishingPhrases = listOf(
         "kyc suspended" to 32,
         "account will be blocked" to 34,
@@ -75,10 +92,12 @@ object SpamDetector {
         }
 
         // 2. Check explicit user blocklist & custom keyword/regex rules
-        for (rule in customRules.filter { it.isEnabled }) {
+        for (rule in customRules) {
+            if (!rule.isEnabled) continue
             when (rule.ruleType) {
                 "BLOCKED_SENDER" -> {
-                    if (lowerSender == rule.pattern.lowercase(Locale.US) || lowerSender.contains(rule.pattern.lowercase(Locale.US))) {
+                    val pat = rule.pattern.lowercase(Locale.US)
+                    if (lowerSender == pat || lowerSender.contains(pat)) {
                         score += 85
                         reasons += "Matches your blocked sender rule (${rule.pattern})"
                     }
@@ -90,7 +109,7 @@ object SpamDetector {
                     }
                 }
                 "CUSTOM_REGEX" -> {
-                    val matched = runCatching { Regex(rule.pattern, RegexOption.IGNORE_CASE).containsMatchIn(body) }.getOrDefault(false)
+                    val matched = getCompiledRegex(rule.pattern)?.containsMatchIn(body) == true
                     if (matched) {
                         score += 70
                         reasons += "Matches custom spam rule: ${rule.description.ifBlank { rule.pattern }}"

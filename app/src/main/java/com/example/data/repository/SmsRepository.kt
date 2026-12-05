@@ -22,6 +22,7 @@ import com.example.domain.category.SmartCategorizer
 import com.example.domain.otp.OtpExtractor
 import com.example.domain.spam.OptionalSenderIntelligenceClient
 import com.example.domain.spam.SpamDetector
+import com.example.notification.FastNotificationPrefs
 import com.example.notification.SonicNotificationManager
 import com.example.sms.DefaultSmsHelper
 import com.example.sms.SmsTransport
@@ -111,7 +112,8 @@ class SmsRepository(
         timestamp: Long = System.currentTimeMillis(),
         simSlot: Int = -1,
         systemSmsId: Long? = null,
-        suppressNotification: Boolean = false
+        suppressNotification: Boolean = false,
+        prePostedFastNotification: Boolean = false
     ): Long = withContext(Dispatchers.IO) {
         val settings = settingsRepo.getSettingsSnapshot()
         val normalizedAddress = normalizeAddress(sender)
@@ -263,6 +265,7 @@ class SmsRepository(
                     description = "Blocked by automation rule"
                 )
             )
+            FastNotificationPrefs.setBlockedSender(context, normalizedAddress, true)
         }
 
         val updatedConv = ConversationEntity(
@@ -347,9 +350,14 @@ class SmsRepository(
                     body = body,
                     otpCode = otpResult.code,
                     isSpam = spamResult.isSpam,
-                    overrideSoundUri = overrideSoundUri ?: updatedConv.customSoundUri
+                    overrideSoundUri = overrideSoundUri ?: updatedConv.customSoundUri,
+                    updateSilentlyInPlace = prePostedFastNotification
                 )
+            } else if (prePostedFastNotification) {
+                SonicNotificationManager.cancelNotification(context, threadId.toInt())
             }
+        } else if (prePostedFastNotification) {
+            SonicNotificationManager.cancelNotification(context, threadId.toInt())
         }
 
         messageId
@@ -618,18 +626,20 @@ class SmsRepository(
     }
 
     suspend fun blockSender(threadId: Long, address: String, block: Boolean) = withContext(Dispatchers.IO) {
+        val normalized = normalizeAddress(address)
         conversationDao.setBlocked(threadId, block)
+        FastNotificationPrefs.setBlockedSender(context, normalized, block)
         if (block) {
             spamRuleDao.insert(
                 SpamRuleEntity(
                     ruleType = "BLOCKED_SENDER",
-                    pattern = normalizeAddress(address),
+                    pattern = normalized,
                     description = "Blocked from conversation"
                 )
             )
         } else {
             val rules = spamRuleDao.getEnabledSnapshot()
-            rules.filter { it.ruleType == "BLOCKED_SENDER" && it.pattern.equals(normalizeAddress(address), ignoreCase = true) }
+            rules.filter { it.ruleType == "BLOCKED_SENDER" && it.pattern.equals(normalized, ignoreCase = true) }
                 .forEach { spamRuleDao.deleteById(it.id) }
         }
     }
@@ -673,9 +683,27 @@ class SmsRepository(
     )
     suspend fun deleteCustomCategory(id: String) = categoryDao.deleteCustomCategory(id)
 
-    suspend fun addSpamRule(rule: SpamRuleEntity) = spamRuleDao.insert(rule)
-    suspend fun updateSpamRule(rule: SpamRuleEntity) = spamRuleDao.update(rule)
-    suspend fun deleteSpamRule(id: Long) = spamRuleDao.deleteById(id)
+    suspend fun addSpamRule(rule: SpamRuleEntity) = withContext(Dispatchers.IO) {
+        spamRuleDao.insert(rule)
+        syncBlockedSendersFastPrefs()
+    }
+
+    suspend fun updateSpamRule(rule: SpamRuleEntity) = withContext(Dispatchers.IO) {
+        spamRuleDao.update(rule)
+        syncBlockedSendersFastPrefs()
+    }
+
+    suspend fun deleteSpamRule(id: Long) = withContext(Dispatchers.IO) {
+        spamRuleDao.deleteById(id)
+        syncBlockedSendersFastPrefs()
+    }
+
+    private suspend fun syncBlockedSendersFastPrefs() {
+        val blocked = spamRuleDao.getEnabledSnapshot()
+            .filter { it.ruleType == "BLOCKED_SENDER" }
+            .map { normalizeAddress(it.pattern) }
+        FastNotificationPrefs.replaceBlockedSenders(context, blocked)
+    }
 
     suspend fun saveAutomationRule(rule: com.example.data.local.entity.AutomationRuleEntity) =
         automationDao.upsertRule(rule)
