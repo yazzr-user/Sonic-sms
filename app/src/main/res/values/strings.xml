@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sonic SMS</string>
+    <string name="app_tagline">Liquid Glass Smart Messaging</string>
+    <string name="channel_personal_name">Personal Messages</string>
+    <string name="channel_otp_name">OTP &amp; Verification</string>
+    <string name="channel_banking_name">Banking &amp; Finance</string>
+    <string name="channel_alerts_name">Important Alerts</string>
+    <string name="channel_promo_name">Promotions &amp; Offers</string>
+    <string name="channel_spam_name">Spam &amp; Suspicious</string>
+    <string name="channel_general_name">Other Categories</string>
+    <string name="action_reply">Reply</string>
+    <string name="action_copy_otp">Copy OTP</string>
+    <string name="action_copy_message">Copy</string>
+    <string name="action_mark_read">Mark Read</string>
+    <string name="action_delete">Delete</string>
+    <string name="error_empty_message">Please enter a message before sending.</string>
+    <string name="error_invalid_recipient">Please enter a valid recipient phone number.</string>
+    <string name="error_invalid_theme_file">Invalid or corrupted .smsTheme file.</string>
+</resources>
